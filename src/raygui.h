@@ -4910,6 +4910,8 @@ int GuiColorBarHue(Rectangle bounds, const char *text, float *hue)
 //      float GuiColorBarHue(Rectangle bounds, float value)
 // NOTE: bounds define the whole picker size; the hue bar is drawn INSIDE bounds, on the right,
 // so the panel passed to GuiColorPanel() is shrunk by HUEBAR_PADDING + HUEBAR_WIDTH on the right
+// NOTE: the color panel previews *color.a by overlaying a checkerboard; alpha is NOT changed here,
+// callers can draw GuiColorBarAlpha() themselves if they need an alpha control
 // NOTE: this picker converts RGB to HSV, which can cause the Hue control to jump. If you have this problem, consider using the HSV variant instead
 int GuiColorPicker(Rectangle bounds, const char *text, Color *color)
 {
@@ -4919,21 +4921,43 @@ int GuiColorPicker(Rectangle bounds, const char *text, Color *color)
     Color temp = { 200, 0, 0, 255 };
     if (color == NULL) color = &temp;
 
-    Rectangle boundsPanel = { (float)bounds.x, (float)bounds.y, (float)(bounds.width - GuiGetStyle(COLORPICKER, HUEBAR_PADDING) - GuiGetStyle(COLORPICKER, HUEBAR_WIDTH)), (float)bounds.height };
-    result = GuiColorPanel(boundsPanel, NULL, color);
+    Rectangle boundsPanel = { bounds.x, bounds.y, (float)(bounds.width - GuiGetStyle(COLORPICKER, HUEBAR_PADDING) - GuiGetStyle(COLORPICKER, HUEBAR_WIDTH)), bounds.height };
+    int r = GuiColorPanel(boundsPanel, NULL, color);
+    if (r != 0) result = r;
 
-    Rectangle boundsHue = { (float)bounds.x + boundsPanel.width + GuiGetStyle(COLORPICKER, HUEBAR_PADDING), (float)bounds.y, (float)GuiGetStyle(COLORPICKER, HUEBAR_WIDTH), (float)bounds.height };
-    //Rectangle boundsAlpha = { bounds.x, bounds.y + bounds.height + GuiGetStyle(COLORPICKER, BARS_PADDING), bounds.width, GuiGetStyle(COLORPICKER, BARS_THICK) };
+    Rectangle boundsHue = { bounds.x + boundsPanel.width + GuiGetStyle(COLORPICKER, HUEBAR_PADDING), bounds.y, (float)GuiGetStyle(COLORPICKER, HUEBAR_WIDTH), bounds.height };
 
     // NOTE: this conversion can cause low hue-resolution, if the r, g and b value are very similar, which causes the hue bar to shift around when only the GuiColorPanel is used
     Vector3 hsv = ConvertRGBtoHSV(RAYGUI_CLITERAL(Vector3){ (*color).r/255.0f, (*color).g/255.0f, (*color).b/255.0f });
 
-    result = GuiColorBarHue(boundsHue, NULL, &hsv.x);
+    r = GuiColorBarHue(boundsHue, NULL, &hsv.x);
+    if (r != 0 && result == RESULT_NONE) result = r;
 
-    //color.a = (unsigned char)(GuiColorBarAlpha(boundsAlpha, (float)color.a/255.0f)*255.0f);
     Vector3 rgb = ConvertHSVtoRGB(hsv);
-
     *color = RAYGUI_CLITERAL(Color){ (unsigned char)roundf(rgb.x*255.0f), (unsigned char)roundf(rgb.y*255.0f), (unsigned char)roundf(rgb.z*255.0f), (*color).a };
+
+    /* 选色面板上叠 (1-alpha) 的棋盘格，让当前 alpha 在选色区直接可见。
+     * 这里只做预览：不画 Alpha 条，也不改 *color.a；需要调 alpha 的宿主自行调用 GuiColorBarAlpha()。 */
+    float invAlpha = 1.0f - (float)(*color).a/255.0f;
+    if (invAlpha > 0.0f)
+    {
+        const int checkSize = 8;
+        int panelW = (int)boundsPanel.width;
+        int panelH = (int)boundsPanel.height;
+        for (int cy = 0; cy < panelH; cy += checkSize)
+        {
+            for (int cx = 0; cx < panelW; cx += checkSize)
+            {
+                Color chk = ((cx/checkSize + cy/checkSize) & 1) ?
+                    RAYGUI_CLITERAL(Color){ 160, 160, 160, 255 } :
+                    RAYGUI_CLITERAL(Color){ 210, 210, 210, 255 };
+                Rectangle cell = { boundsPanel.x + cx, boundsPanel.y + cy,
+                    (float)((cx + checkSize < panelW) ? checkSize : panelW - cx),
+                    (float)((cy + checkSize < panelH) ? checkSize : panelH - cy) };
+                DrawRectangleRec(cell, Fade(chk, invAlpha));
+            }
+        }
+    }
 
     return result;
 }
