@@ -841,9 +841,14 @@ typedef enum {
     #define RAYGUI_MAX_HIT_STACK        32
 #endif
 
+#if !defined(RAYGUI_MAX_MODAL_STACK)
+    #define RAYGUI_MAX_MODAL_STACK      8       // Nested popups/dropdowns per GuiContext
+#endif
+
 typedef struct GuiHitEntry {
     unsigned int id;                // Control id (internal)
     int dragDirection;              // GuiDragDirection flags supported by the control (internal)
+    Rectangle bounds;               // Control bounds, used to filter hits while a modal region is open
 } GuiHitEntry;
 
 #if !defined(RAYGUI_VALUEBOX_MAX_CHARS)
@@ -903,6 +908,14 @@ typedef struct GuiContext {
 
     // Active modal control: TextBox/ValueBox editing or Dropdown expanded (one at a time)
     unsigned int editId;
+    // Stacked modal regions: controls outside the top region cannot hit or interact.
+    // This is what makes a scripted popup behave like GuiDropdownBox while still
+    // letting the popup's own child controls run.
+    Rectangle modalRegion[RAYGUI_MAX_MODAL_STACK];
+    unsigned int modalRegionFrame[RAYGUI_MAX_MODAL_STACK];
+    unsigned int modalStackId[RAYGUI_MAX_MODAL_STACK];
+    unsigned int modalStackFrame[RAYGUI_MAX_MODAL_STACK];
+    int modalStackDepth;
     bool suppressEditStart;          // A text editor committed this frame; block new editors until next frame
     int textBoxCursorIndex;
     int autoCursorCounter;
@@ -998,6 +1011,33 @@ RAYGUIAPI void GuiCancel(GuiContext *ctx);                      // ctx==NULL: cu
 RAYGUIAPI void GuiReleaseCapture(GuiContext *ctx);              // ctx==NULL: current; drop capture only
 RAYGUIAPI void GuiSetDragThreshold(float threshold);            // Set global drag threshold in pixels (default 5)
 RAYGUIAPI float GuiGetDragThreshold(void);                      // Get global drag threshold in pixels
+
+// Foreign controls: host/script-drawn widgets that join the same press/drag
+// arbitration as built-in controls. Call where the widget is drawn (inside one
+// Begin/End pass); dragDirection uses GuiDragDirection flags (1=horizontal,
+// 2=vertical, 3=both). A horizontal-only widget wins horizontal drags over a
+// BOTH-direction scroll panel and loses vertical drags to it.
+RAYGUIAPI unsigned int GuiBeginForeignControl(Rectangle bounds, int dragDirection); // assign id + register hit; returns the id
+RAYGUIAPI bool GuiForeignDragActive(unsigned int id);           // this id owns the confirmed drag this frame
+
+// Script-extensible layered UI: the popup draws LAST inside one Begin/End pass.
+// GuiSetControlIdBase() pins the automatic id counter so popup controls keep stable ids
+// regardless of how many controls were drawn before them; nothing may be drawn afterwards.
+// GuiPushModal() saves the current modal on a per-context stack, makes idBase the modal
+// owner and blocks hits outside bounds. Controls inside bounds remain interactive, so a
+// scripted popup can use normal raygui child controls. GuiPopModal() restores the outer
+// layer; GuiRefreshModal() must be called once per frame while the layer is drawn.
+RAYGUIAPI void GuiSetControlIdBase(unsigned int id);            // Reset automatic control id counter (use before a last-drawn popup)
+RAYGUIAPI void GuiPushModal(unsigned int idBase, Rectangle bounds);
+RAYGUIAPI void GuiRefreshModal(void);                           // Keep the top modal layer alive for this frame
+RAYGUIAPI void GuiPopModal(void);                               // Restore modal state from the stack
+RAYGUIAPI bool GuiIsModalActive(void);                          // Any modal region/owner active this frame
+// Explicit-context variants, for bindings that call outside a GuiBegin/End pass.
+RAYGUIAPI void GuiPushModalTo(GuiContext *ctx, unsigned int idBase, Rectangle bounds);
+RAYGUIAPI void GuiRefreshModalTo(GuiContext *ctx);
+RAYGUIAPI void GuiPopModalTo(GuiContext *ctx);
+RAYGUIAPI bool GuiIsModalActiveTo(GuiContext *ctx);
+RAYGUIAPI Rectangle GuiGetModalBoundsTo(GuiContext *ctx);   // Top modal region; zero rect when none
 
 // Layout measurement: bind a sink to the current context and every control drawn afterwards
 // reports the bounds it was given (before any internal adjustment). Pass NULL to detach.
@@ -1972,6 +2012,7 @@ static void GuiAddHit(unsigned int id, int dragDirection)
     GuiHitEntry *entry = &guiCapture.hitStack[guiCapture.hitStackCount];
     entry->id = id;
     entry->dragDirection = dragDirection;
+    entry->bounds = guiCapture.currentBounds;
     guiCapture.hitStackCount++;
 }
 
@@ -1992,6 +2033,24 @@ static void GuiControlBegin(Rectangle bounds, int dragDirection)
     if (GuiHitTest(bounds)) GuiAddHit(guiCapture.currentId, dragDirection);
 }
 
+// Foreign control variant of GuiControlBegin for host/script-drawn widgets: assign the
+// id and register the hit exactly like a built-in control, then return the id so the
+// caller can query drag ownership with GuiForeignDragActive() on later frames.
+unsigned int GuiBeginForeignControl(Rectangle bounds, int dragDirection)
+{
+    unsigned int id = GuiNextControlId();
+    guiCapture.currentBounds = bounds;
+    guiCapture.currentDirection = dragDirection;
+    if (GuiHitTest(bounds)) GuiAddHit(id, dragDirection);
+    return id;
+}
+
+// True while this foreign control owns the confirmed drag (won the direction arbitration)
+bool GuiForeignDragActive(unsigned int id)
+{
+    return guiCapture.dragActive && (guiCapture.capturedId == id);
+}
+
 // Register an additional hit region for the current control (for example a selector button)
 static void GuiRegisterCurrentHit(Rectangle bounds)
 {
@@ -2005,14 +2064,35 @@ static bool GuiIsCapturedControl(void)
     return (guiCapture.currentId != 0) && (guiCapture.currentId == guiCapture.capturedId) && guiCapture.isConfirmed;
 }
 
+// Modal regions are stacked: the top one decides which controls may receive input.
+// A control must be fully contained by the region: an overlap test would let any
+// full-screen container (scroll panel, window) keep accepting input behind a popup.
+static bool GuiInModalRegionCtx(GuiContext *ctx, Rectangle bounds)
+{
+    if (ctx->modalStackDepth <= 0) return true;
+    Rectangle r = ctx->modalRegion[ctx->modalStackDepth - 1];
+    if (r.width <= 0.0f || r.height <= 0.0f) return true;
+    const float eps = 0.5f;
+    return (bounds.x >= r.x - eps) && (bounds.y >= r.y - eps) &&
+           (bounds.x + bounds.width <= r.x + r.width + eps) &&
+           (bounds.y + bounds.height <= r.y + r.height + eps);
+}
+static bool GuiInModalRegion(Rectangle bounds)
+{
+    return GuiInModalRegionCtx(guiCurrentContext, bounds);
+}
+
 // Check if the current control is the hover target for this frame
 static bool GuiIsHovered(void)
 {
     if (guiLocked) return false;
+    if (!GuiInModalRegion(guiCapture.currentBounds)) return false;
     return (guiCapture.currentId != 0) && (guiCapture.currentId == guiCapture.hoverId);
 }
 
-// Check if the current control is the active modal control
+// Check if the current control itself owns modal input (text edit / expanded dropdown).
+// Being inside a modal region only grants permission to participate in normal hit
+// arbitration; it must not make every child control fire on the same release.
 static bool GuiIsModal(void)
 {
     return (guiCapture.currentId != 0) && (guiCapture.currentId == guiCapture.editId);
@@ -2030,6 +2110,77 @@ static void GuiClearModal(void)
 {
     if (guiCapture.editId == guiCapture.currentId) guiCapture.editId = 0;
 }
+
+// Reset the automatic id counter. Scripts call this immediately before drawing a popup that
+// must keep stable control ids across frames. The popup must be the last thing drawn in the
+// Begin/End pass; any control drawn afterwards reuses the same ids.
+void GuiSetControlIdBase(unsigned int id)
+{
+    guiCapture.nextId = (id != 0)? id : 1;
+}
+
+// Push a modal layer. idBase becomes the pointer owner; only controls inside bounds
+// can hit or interact. Balanced with GuiPopModal() when the layer closes.
+void GuiPushModalTo(GuiContext *ctx, unsigned int idBase, Rectangle bounds)
+{
+    int top = ctx->modalStackDepth;
+    if (top < RAYGUI_MAX_MODAL_STACK)
+    {
+        ctx->modalStackId[top] = ctx->editId;
+        ctx->modalStackFrame[top] = ctx->modalFrame;
+        ctx->modalRegion[top] = bounds;
+        ctx->modalRegionFrame[top] = ctx->frameCounter;
+        ctx->modalStackDepth = top + 1;
+    }
+    ctx->editId = (idBase != 0)? idBase : 1;
+    ctx->modalFrame = ctx->frameCounter;
+}
+
+// Keep the active modal layer alive for one more frame. Call every frame while it is drawn.
+void GuiRefreshModalTo(GuiContext *ctx)
+{
+    ctx->modalFrame = ctx->frameCounter;
+    if (ctx->modalStackDepth > 0)
+        ctx->modalRegionFrame[ctx->modalStackDepth - 1] = ctx->frameCounter;
+}
+
+// Restore the outer modal. Popping an empty stack clears modal ownership.
+void GuiPopModalTo(GuiContext *ctx)
+{
+    if (ctx->modalStackDepth > 0)
+    {
+        int top = --ctx->modalStackDepth;
+        ctx->editId = ctx->modalStackId[top];
+        ctx->modalFrame = ctx->modalStackFrame[top];
+        // The restored layer is still visible this frame; keep it alive until its
+        // own GuiRefreshModal() on the next frame.
+        ctx->modalRegionFrame[top] = ctx->frameCounter;
+    }
+    else
+    {
+        ctx->editId = 0;
+        ctx->modalFrame = 0;
+    }
+}
+
+bool GuiIsModalActiveTo(GuiContext *ctx)
+{
+    return (ctx->modalStackDepth > 0) || (ctx->editId != 0);
+}
+
+// Bounds of the top modal region; zero rectangle when no region is open. Useful for
+// scripted popups to distinguish "outside the popup" from "inside a nested dropdown".
+Rectangle GuiGetModalBoundsTo(GuiContext *ctx)
+{
+    if (ctx->modalStackDepth <= 0) return RAYGUI_CLITERAL(Rectangle){ 0.0f, 0.0f, 0.0f, 0.0f };
+    return ctx->modalRegion[ctx->modalStackDepth - 1];
+}
+
+void GuiPushModal(unsigned int idBase, Rectangle bounds) { GuiPushModalTo(guiCurrentContext, idBase, bounds); }
+void GuiRefreshModal(void) { GuiRefreshModalTo(guiCurrentContext); }
+void GuiPopModal(void) { GuiPopModalTo(guiCurrentContext); }
+bool GuiIsModalActive(void) { return GuiIsModalActiveTo(guiCurrentContext); }
+Rectangle GuiGetModalBounds(void) { return GuiGetModalBoundsTo(guiCurrentContext); }
 
 // Enter text edit mode for the current control
 // NOTE: editId is the single source of truth: only one text control can be edited at a
@@ -2063,6 +2214,7 @@ static bool GuiHitControl(void)
     unsigned int id = guiCapture.currentId;
     if (id == 0) return false;
     if (guiLocked) return false;
+    if (!GuiInModalRegion(guiCapture.currentBounds)) return false;
 
     // Modal controls own the pointer until they finish
     if (GuiIsModal()) return true;
@@ -2099,6 +2251,7 @@ static bool GuiCanInteract(void)
     unsigned int id = guiCapture.currentId;
     if (id == 0) return false;
     if (guiLocked) return false;
+    if (!GuiInModalRegion(guiCapture.currentBounds)) return false;
     if (GuiIsModal()) return true;
     if (guiCapture.pointerPressed) return false;
     if (!guiCapture.isConfirmed) return false;
@@ -2134,6 +2287,8 @@ static void GuiResetContextState(GuiContext *ctx)
     ctx->hoverId = 0;
     ctx->hoverIdNext = 0;
     ctx->editId = 0;
+    ctx->modalStackDepth = 0;
+    ctx->modalFrame = 0;
     ctx->suppressEditStart = false;
     ctx->commitId = 0;
     ctx->modalFrame = 0;
@@ -2171,6 +2326,8 @@ static void GuiPrepareContext(GuiContext *ctx)
     ctx->frameCounter++;
     ctx->nextId = 1;
     ctx->scopeDepth = 0;
+    // modalStackDepth is frame-crossing state: a popup pushed on open stays pushed
+    // while it is drawn. Stale layers are expired in GuiFinalizeContext().
     ctx->hitStackCount = 0;
     ctx->currentId = 0;
     ctx->frameTriggered = false;
@@ -2205,7 +2362,9 @@ static void GuiPrepareContext(GuiContext *ctx)
     if (ctx->pointerPressed)
     {
         ctx->startPos = ctx->pointerPosition;
-        ctx->tentativeId = ctx->editId;
+        // A modal region picks its owner from the allowed hits below; a single
+        // modal control (text edit / dropdown) keeps the pointer itself.
+        ctx->tentativeId = (ctx->modalStackDepth > 0)? 0 : ctx->editId;
         ctx->capturedId = 0;
         ctx->isConfirmed = false;
         ctx->didDrag = false;
@@ -2243,6 +2402,8 @@ static void GuiPrepareContext(GuiContext *ctx)
             // regular controls such as buttons still trigger on release.
             for (int i = ctx->pressHitStackCount - 1; i >= 0; i--)
             {
+                if ((ctx->modalStackDepth > 0) &&
+                    !GuiInModalRegionCtx(ctx, ctx->pressHitStack[i].bounds)) continue;
                 if ((ctx->pressHitStack[i].dragDirection & direction) != 0)
                 {
                     ctx->capturedId = ctx->pressHitStack[i].id;
@@ -2283,14 +2444,33 @@ static void GuiFinalizeContext(GuiContext *ctx)
 {
     if (!ctx->inFrame) return;
 
+    // A modal layer that was not refreshed this frame is gone: drop the whole stack.
+    if ((ctx->modalStackDepth > 0) &&
+        (ctx->modalRegionFrame[ctx->modalStackDepth - 1] != ctx->frameCounter))
+    {
+        ctx->modalStackDepth = 0;
+        ctx->editId = 0;
+    }
+
+    // Find the topmost hit that the active modal region allows
+    int allowedHit = -1;
+    for (int i = ctx->hitStackCount - 1; i >= 0; i--)
+    {
+        if ((ctx->modalStackDepth <= 0) || GuiInModalRegion(ctx->hitStack[i].bounds))
+        {
+            allowedHit = i;
+            break;
+        }
+    }
+
     if (ctx->pointerPressed)
     {
         ctx->pressHitStackCount = ctx->hitStackCount;
         for (int i = 0; i < ctx->hitStackCount; i++) ctx->pressHitStack[i] = ctx->hitStack[i];
 
-        // Press on a control without a modal: tentative owner is the topmost hit
-        if ((ctx->tentativeId == 0) && (ctx->hitStackCount > 0))
-            ctx->tentativeId = ctx->hitStack[ctx->hitStackCount - 1].id;
+        // Press on a control without a modal: tentative owner is the topmost allowed hit
+        if ((ctx->tentativeId == 0) && (allowedHit >= 0))
+            ctx->tentativeId = ctx->hitStack[allowedHit].id;
     }
 
     // Drop the active editor/dropdown if its control was not drawn this frame
@@ -2301,12 +2481,15 @@ static void GuiFinalizeContext(GuiContext *ctx)
     }
 
     if (ctx->capturedId != 0) ctx->hoverIdNext = ctx->capturedId;
-    else if (ctx->hitStackCount > 0) ctx->hoverIdNext = ctx->hitStack[ctx->hitStackCount - 1].id;
+    else if (allowedHit >= 0) ctx->hoverIdNext = ctx->hitStack[allowedHit].id;
     else ctx->hoverIdNext = 0;
 
     // Report ownership back to the host. tentativeId is set on the press frame, capturedId
     // on confirmed drag/release frames; either one means the UI consumed this pointer.
-    ctx->pointerCaptured = (ctx->capturedId != 0) || (ctx->tentativeId != 0);
+    // An open modal region consumes the pointer even when no child took capture,
+    // so the host will not run gizmo/flycam on the same gesture.
+    ctx->pointerCaptured = (ctx->capturedId != 0) || (ctx->tentativeId != 0) ||
+                           (ctx->modalStackDepth > 0);
 
     ctx->inFrame = false;
     ctx->currentId = 0;
@@ -3238,8 +3421,7 @@ int GuiDropdownBox(Rectangle bounds, const char *text, int *active)
         {
             // Dropdown is modal while open: it owns the press even outside its bounds,
             // so the underlying controls are not activated when it closes
-            guiCapture.modalFrame = guiCapture.frameCounter;
-            GuiSetModal();
+            GuiRefreshModal();
             state = STATE_PRESSED;
 
             // Check focused and selected item
@@ -3262,9 +3444,8 @@ int GuiDropdownBox(Rectangle bounds, const char *text, int *active)
             {
                 if (itemFocused >= 0) itemSelected = itemFocused;
 
-                guiCapture.editId = 0;
                 expanded = false;
-                GuiClearModal();
+                GuiPopModal();   // Restore the outer popup/editor instead of dropping all modal state
 
                 result = (itemSelected != prevActive)? GuiDiscreteResult(RESULT_CHANGED) : GuiDiscreteResult(RESULT_PRESSED);
             }
@@ -3273,10 +3454,8 @@ int GuiDropdownBox(Rectangle bounds, const char *text, int *active)
         {
             if (GuiHitControl() && GuiIsPointerReleased())
             {
-                guiCapture.editId = dropdownId;
-                guiCapture.modalFrame = guiCapture.frameCounter;
                 expanded = true;
-                GuiSetModal();
+                GuiPushModal(dropdownId, boundsOpen);  // Block everything outside the open dropdown
 
                 state = STATE_PRESSED;
                 result = GuiDiscreteResult(RESULT_PRESSED);
@@ -4207,6 +4386,10 @@ int GuiSlider(Rectangle bounds, const char *textLeft, const char *textRight, flo
 
     // Update control
     //--------------------------------------------------------------------
+    // HORIZONTAL: only a horizontal movement past the drag threshold claims the
+    // gesture, so a vertical drag starting on the slider inside a scroll panel
+    // pans the panel instead. Once claimed, the whole gesture stays with the
+    // slider (no re-arbitration while held), vertical movement is consumed.
     GuiControlBegin(bounds, GUI_DRAG_HORIZONTAL);
     if (state != STATE_DISABLED)
     {
