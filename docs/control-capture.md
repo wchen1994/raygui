@@ -259,6 +259,7 @@ release 帧的返回规则：
     和外部值 clamp，`maxValue <= minValue` 表示不限制。光标、选择、粘贴等交互与 TextBox 一致；
     输入数字不会在提交前修改 `*value`。
   - **Dropdown 的展开状态也由 GUI 内部保存**（与文本编辑共用 `editId`），业务层不需要 editMode 变量。
+- `GuiTextBoxMulti(bounds, text, textSize, Rectangle *contentRect)` 使用同一套编辑/提交/模态语义，只把硬换行 `\n` 当作行边界（不支持自动 wrap）：ENTER 插入换行，Ctrl+ENTER / ESC / 外部点击提交；Home/End 作用于当前行，↑/↓ 跨行时保持期望列，行首 Backspace / 行尾 Delete 合并相邻行。`contentRect` 可选，每帧输出完整文本所需矩形（最长行宽 + 所有行高 + 边框/内边距），只用于布局测量，不参与命中与 capture，也不修改传给控件的 `bounds`。
 - `GuiGrid()` 不再返回 `RESULT_PRESSED`，只输出 `mouseCell`。
 - `GuiLock()` 阻断所有输入（指针、键盘、滚轮），包括正在编辑的 TextBox、展开的 Dropdown 和
   拖动中的 Slider/ScrollBar；锁定期间交互状态冻结，解锁后继续。

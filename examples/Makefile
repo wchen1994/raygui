@@ -359,6 +359,7 @@ EXAMPLES = \
     property_list/property_list \
     portable_window/portable_window \
     scroll_panel/scroll_panel \
+    scroll_textbox/scroll_textbox \
     style_selector/style_selector \
     custom_sliders/custom_sliders \
     animation_curve/animation_curve \

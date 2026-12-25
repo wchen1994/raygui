@@ -1,3 +1,6 @@
+cmake_minimum_required(VERSION 3.10)
+project(capture_core_test C)
+
 add_executable(capture_core_test capture_core_test.c)
 target_include_directories(capture_core_test PRIVATE ${RAYGUI_SRC})
 set_target_properties(capture_core_test PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)

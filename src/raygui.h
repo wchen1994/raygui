@@ -919,6 +919,7 @@ typedef struct GuiContext {
     bool suppressEditStart;          // A text editor committed this frame; block new editors until next frame
     int textBoxCursorIndex;
     int autoCursorCounter;
+    float textBoxMultiDesiredX;          // Multiline TextBox: desired cursor x for vertical moves
 
     // GuiTextInputBox internal text box id, used to know if its editor is active
     unsigned int dialogTextId;
@@ -1094,6 +1095,7 @@ RAYGUIAPI int GuiSpinner(Rectangle bounds, const char *text, int *value, int min
 RAYGUIAPI int GuiValueBox(Rectangle bounds, const char *text, int *value, int minValue, int maxValue); // Int ValueBox: internal buffer, parse on commit; maxValue <= minValue disables limits
 RAYGUIAPI int GuiValueBoxFloat(Rectangle bounds, const char *text, float *value, float minValue, float maxValue); // Float ValueBox, same rules as GuiValueBox
 RAYGUIAPI int GuiTextBox(Rectangle bounds, char *text, int textSize);                   // Text Box; textSize includes the terminator; focus is internal
+RAYGUIAPI int GuiTextBoxMulti(Rectangle bounds, char *text, int textSize, Rectangle *contentRect); // Multi-line Text Box; contentRect is an optional full-text size output
 
 RAYGUIAPI int GuiSlider(Rectangle bounds, const char *textLeft, const char *textRight, float *value, float minValue, float maxValue); // Slider control
 RAYGUIAPI int GuiSliderBar(Rectangle bounds, const char *textLeft, const char *textRight, float *value, float minValue, float maxValue); // Slider Bar control
@@ -1835,6 +1837,7 @@ static const char *GetClipboardText(void); // -- GuiTextBox()
 // Drawing required functions
 //-------------------------------------------------------------------------------
 static void DrawRectangle(int x, int y, int width, int height, Color color); // -- GuiDrawRectangle()
+static void DrawRectangleRec(Rectangle rec, Color color); // -- GuiColorPicker()
 static void DrawRectangleGradientEx(Rectangle rec, Color col1, Color col2, Color col3, Color col4); // -- GuiColorPicker()
 static void DrawTexturePro(Texture2D texture, Rectangle source, Rectangle dest, Vector2 origin, float rotation, Color tint); // -- GuiDrawIcon()
 static void DrawTextCodepoint(Font font, int codepoint, Vector2 position, float fontSize, Color tint); // -- GuiDrawText()
@@ -2304,6 +2307,7 @@ static void GuiResetContextState(GuiContext *ctx)
     ctx->triggeredId = 0;
     ctx->textBoxCursorIndex = 0;
     ctx->autoCursorCounter = 0;
+    ctx->textBoxMultiDesiredX = 0.0f;
     ctx->editText[0] = '\0';
     ctx->commitText[0] = '\0';
     ctx->editTextIsValueBox = false;
@@ -3516,13 +3520,105 @@ int GuiDropdownBox(Rectangle bounds, const char *text, int *active)
     return result;
 }
 
-// Text Box control
+// Helpers for multiline text editing: byte ranges are based on '\n' only, matching GuiDrawText()
+static void GuiTextBoxLineAt(const char *text, int textLength, int cursorIndex, int *lineStart, int *lineEnd, int *lineIndex)
+{
+    int start = 0;
+    int index = 0;
+    for (int i = 0; (i < cursorIndex) && (i < textLength) && (text != NULL); i++)
+    {
+        if (text[i] == '\n') { start = i + 1; index++; }
+    }
+
+    int end = start;
+    while ((end < textLength) && (text != NULL) && (text[end] != '\n')) end++;
+
+    if (lineStart != NULL) *lineStart = start;
+    if (lineEnd != NULL) *lineEnd = end;
+    if (lineIndex != NULL) *lineIndex = index;
+}
+
+static void GuiTextBoxLineByIndex(const char *text, int textLength, int lineIndex, int *lineStart, int *lineEnd)
+{
+    int start = 0;
+    int index = 0;
+    while ((index < lineIndex) && (start < textLength) && (text != NULL))
+    {
+        int p = start;
+        while ((p < textLength) && (text[p] != '\n')) p++;
+        if (p >= textLength) { start = textLength; break; }
+        start = p + 1;
+        index++;
+    }
+
+    int end = start;
+    while ((end < textLength) && (text != NULL) && (text[end] != '\n')) end++;
+
+    if (lineStart != NULL) *lineStart = start;
+    if (lineEnd != NULL) *lineEnd = end;
+}
+
+// Width of a byte range inside one line, including the per-glyph spacing used by GuiDrawText().
+// GuiGetTextWidth(text + index) returns the widest REMAINING line, so it must not be used for
+// cursor offsets once the buffer contains '\n'.
+static float GuiTextBoxRangeWidth(const char *text, int start, int end)
+{
+    if ((text == NULL) || (start >= end)) return 0.0f;
+
+    float scaleFactor = (float)GuiGetStyle(DEFAULT, TEXT_SIZE)/(float)guiFont.baseSize;
+    float width = 0.0f;
+
+    for (int i = start; i < end; )
+    {
+        int codepointSize = 0;
+        int codepoint = GetCodepointNext(text + i, &codepointSize);
+        if (codepointSize <= 0) codepointSize = 1;
+
+        int glyphIndex = GetGlyphIndex(guiFont, codepoint);
+        float glyphWidth = (guiFont.glyphs[glyphIndex].advanceX == 0)? (float)guiFont.recs[glyphIndex].width*scaleFactor :
+                                                                     (float)guiFont.glyphs[glyphIndex].advanceX*scaleFactor;
+
+        width += glyphWidth + (float)GuiGetStyle(DEFAULT, TEXT_SPACING);
+        i += codepointSize;
+    }
+
+    return width;
+}
+
+// Return byte offset in [start, end) whose glyph center is closest to targetX
+static int GuiTextBoxIndexAtX(const char *text, int start, int end, float targetX, float scaleFactor)
+{
+    if (text == NULL) return start;
+
+    float width = 0.0f;
+    for (int i = start; i < end; )
+    {
+        int codepointSize = 0;
+        int codepoint = GetCodepointNext(text + i, &codepointSize);
+        if (codepointSize <= 0) codepointSize = 1;
+
+        int glyphIndex = GetGlyphIndex(guiFont, codepoint);
+        float glyphWidth = (guiFont.glyphs[glyphIndex].advanceX == 0)? (float)guiFont.recs[glyphIndex].width*scaleFactor :
+                                                                      (float)guiFont.glyphs[glyphIndex].advanceX*scaleFactor;
+
+        if (targetX <= (width + glyphWidth/2)) return i;
+
+        width += glyphWidth + (float)GuiGetStyle(DEFAULT, TEXT_SPACING);
+        i += codepointSize;
+    }
+
+    return end;
+}
+
+// Text Box control (single-line and multiline share the same editing core)
 // NOTE: Returns RESULT_PRESSED on commit (ENTER, ESCAPE or click outside) and RESULT_EDIT_TAP
 // on the frame editing starts (confirmed tap); edit state and cursor are internal (editId),
 // so no caller-side editMode is needed. textSize includes the string terminator.
 // styleControl lets ValueBox reuse this implementation with VALUEBOX styling; readOnly
-// disables editing for that invocation.
-static int GuiTextBoxStyled(Rectangle bounds, char *text, int textSize, int styleControl, bool readOnly)
+// disables editing for that invocation. In multiline mode contentRect receives the
+// rectangle required to display the whole text (widest line, all hard-broken lines).
+static int GuiTextBoxStyled(Rectangle bounds, char *text, int textSize, int styleControl, bool readOnly,
+                            bool multiline, Rectangle *contentRect)
 {
     #if !defined(RAYGUI_TEXTBOX_AUTO_CURSOR_COOLDOWN)
         #define RAYGUI_TEXTBOX_AUTO_CURSOR_COOLDOWN  20        // Frames to wait for autocursor movement
@@ -3536,28 +3632,58 @@ static int GuiTextBoxStyled(Rectangle bounds, char *text, int textSize, int styl
 
     int textBoxCursorIndex = guiCapture.textBoxCursorIndex;
     int autoCursorCounter = guiCapture.autoCursorCounter;
+    bool verticalMove = false;
 
-    bool multiline = false;
     int wrapMode = GuiGetStyle(DEFAULT, TEXT_WRAP_MODE);
+    int border = GuiGetStyle(styleControl, BORDER_WIDTH);
+    int padding = GuiGetStyle(styleControl, TEXT_PADDING);
+    int textSizeValue = GuiGetStyle(DEFAULT, TEXT_SIZE);
+    int linePitch = textSizeValue + GuiGetStyle(DEFAULT, TEXT_LINE_SPACING);
 
     Rectangle textBounds = GetTextBounds(styleControl, bounds);
     int textLength = (text != NULL)? (int)strlen(text) : 0; // Get current text length
     int thisCursorIndex = textBoxCursorIndex;
     if (thisCursorIndex > textLength) thisCursorIndex = textLength;
-    int textWidth = GuiGetTextWidth(text) - GuiGetTextWidth(text + thisCursorIndex);
-    int textIndexOffset = 0; // Text index offset to start drawing in the box
+
+    int lineStart = 0;
+    int lineEnd = textLength;
+    int lineIndex = 0;
+    if (multiline) GuiTextBoxLineAt(text, textLength, thisCursorIndex, &lineStart, &lineEnd, &lineIndex);
+
+    int lineCount = 1;
+    for (int i = 0; i < textLength; i++) if (text[i] == '\n') lineCount++;
+
+    // Report the rectangle required to display the full text, including control insets
+    if (contentRect != NULL)
+    {
+        contentRect->x = bounds.x;
+        contentRect->y = bounds.y;
+        contentRect->width = (float)(GuiGetTextWidth(text) + 2*(border + padding));
+        contentRect->height = (float)(lineCount*textSizeValue + (lineCount - 1)*GuiGetStyle(DEFAULT, TEXT_LINE_SPACING) + 2*(border + padding));
+    }
+
+    float textWidth = GuiTextBoxRangeWidth(text, lineStart, thisCursorIndex);
+    int textIndexOffset = 0; // Text index offset to start drawing in the box (active line in multiline mode)
 
     // Cursor rectangle
     // NOTE: Position X value should be updated
     Rectangle cursor = {
         textBounds.x + textWidth + GuiGetStyle(DEFAULT, TEXT_SPACING),
-        textBounds.y + textBounds.height/2 - GuiGetStyle(DEFAULT, TEXT_SIZE),
+        textBounds.y + textBounds.height/2 - textSizeValue,
         2,
-        (float)GuiGetStyle(DEFAULT, TEXT_SIZE)*2
+        (float)textSizeValue*2
     };
 
-    if (cursor.height >= bounds.height) cursor.height = bounds.height - GuiGetStyle(styleControl, BORDER_WIDTH)*2;
-    if (cursor.y < (bounds.y + GuiGetStyle(styleControl, BORDER_WIDTH))) cursor.y = bounds.y + GuiGetStyle(styleControl, BORDER_WIDTH);
+    if (multiline)
+    {
+        cursor.y = textBounds.y + (float)(lineIndex*linePitch);
+        cursor.height = (float)textSizeValue;
+    }
+    else
+    {
+        if (cursor.height >= bounds.height) cursor.height = bounds.height - border*2;
+        if (cursor.y < (bounds.y + border)) cursor.y = bounds.y + border;
+    }
 
     // Mouse cursor rectangle
     // NOTE: Initialized outside of screen
@@ -3608,6 +3734,7 @@ static int GuiTextBoxStyled(Rectangle bounds, char *text, int textSize, int styl
             GuiBeginTextEdit(textLength);
             textBoxCursorIndex = textLength;
             autoCursorCounter = 0;
+            guiCapture.textBoxMultiDesiredX = 0.0f;
             editing = true;
 
             // editText only belongs to ValueBox; a normal TextBox uses the caller buffer
@@ -3634,6 +3761,7 @@ static int GuiTextBoxStyled(Rectangle bounds, char *text, int textSize, int styl
 
                 textBoxCursorIndex = 0;
                 autoCursorCounter = 0;
+                guiCapture.textBoxMultiDesiredX = 0.0f;
                 GuiClearModal();
                 editing = false;
             }
@@ -3657,20 +3785,24 @@ static int GuiTextBoxStyled(Rectangle bounds, char *text, int textSize, int styl
 
             if (textBoxCursorIndex > textLength) textBoxCursorIndex = textLength;
 
-            // If text does not fit in the textbox and current cursor position is out of bounds,
-            // adding an index offset to text for drawing only what requires depending on cursor
+            // If the active line does not fit in the textbox and the cursor is out of bounds,
+            // add an index offset to the line start and draw only what is required
             while (textWidth >= textBounds.width)
             {
                 int nextCodepointSize = 0;
-                GetCodepointNext(text + textIndexOffset, &nextCodepointSize);
+                GetCodepointNext(text + lineStart + textIndexOffset, &nextCodepointSize);
+                if (nextCodepointSize <= 0) nextCodepointSize = 1;
+                if ((lineStart + textIndexOffset + nextCodepointSize) > textBoxCursorIndex) break;
 
                 textIndexOffset += nextCodepointSize;
 
-                textWidth = GuiGetTextWidth(text + textIndexOffset) - GuiGetTextWidth(text + textBoxCursorIndex);
+                textWidth = GuiTextBoxRangeWidth(text, lineStart + textIndexOffset, textBoxCursorIndex);
             }
 
+            bool commitShortcut = multiline && GUI_KEY_PRESSED(KEY_ENTER) &&
+                                  (GUI_KEY_DOWN(KEY_LEFT_CONTROL) || GUI_KEY_DOWN(KEY_RIGHT_CONTROL));
             int codepoint = GUI_INPUT_KEY; // Get Unicode codepoint
-            if (multiline && GUI_KEY_PRESSED(KEY_ENTER)) codepoint = (int)'\n';
+            if (multiline && GUI_KEY_PRESSED(KEY_ENTER) && !commitShortcut) codepoint = (int)'\n';
 
             // Encode codepoint as UTF-8
             int codepointSize = 0;
@@ -3730,11 +3862,16 @@ static int GuiTextBoxStyled(Rectangle bounds, char *text, int textSize, int styl
                 //result = RESULT_CHANGED;
             }
 
-            // Move cursor to start
-            if ((textLength > 0) && GUI_KEY_PRESSED(KEY_HOME)) textBoxCursorIndex = 0;
+            // Refresh the active line after all text edits
+            lineStart = 0; lineEnd = textLength; lineIndex = 0;
+            if (multiline) GuiTextBoxLineAt(text, textLength, textBoxCursorIndex, &lineStart, &lineEnd, &lineIndex);
 
-            // Move cursor to end
-            if ((textLength > textBoxCursorIndex) && GUI_KEY_PRESSED(KEY_END)) textBoxCursorIndex = textLength;
+            // Move cursor to line start (multiline) or text start; Ctrl+HOME moves to text start
+            bool ctrlHeld = GUI_KEY_DOWN(KEY_LEFT_CONTROL) || GUI_KEY_DOWN(KEY_RIGHT_CONTROL);
+            if (GUI_KEY_PRESSED(KEY_HOME)) textBoxCursorIndex = (multiline && !ctrlHeld)? lineStart : 0;
+
+            // Move cursor to line end (multiline) or text end; Ctrl+END moves to text end
+            if (GUI_KEY_PRESSED(KEY_END)) textBoxCursorIndex = (multiline && !ctrlHeld)? lineEnd : textLength;
 
             // Delete related codepoints from text, after current cursor position
             if ((textLength > textBoxCursorIndex) && GUI_KEY_PRESSED(KEY_DELETE) && (GUI_KEY_DOWN(KEY_LEFT_CONTROL) || GUI_KEY_DOWN(KEY_RIGHT_CONTROL)))
@@ -3748,7 +3885,7 @@ static int GuiTextBoxStyled(Rectangle bounds, char *text, int textSize, int styl
                 // Not using isalnum() since it only works on ASCII characters
                 nextCodepoint = GetCodepointNext(text + offset, &nextCodepointSize);
                 bool puctuation = ispunct(nextCodepoint & 0xff);
-                while (offset < textLength)
+                while (offset < lineEnd)
                 {
                     if ((puctuation && !ispunct(nextCodepoint & 0xff)) ||
                         (!puctuation && (isspace(nextCodepoint & 0xff) || ispunct(nextCodepoint & 0xff)))) break;
@@ -3759,7 +3896,7 @@ static int GuiTextBoxStyled(Rectangle bounds, char *text, int textSize, int styl
                 }
 
                 // Check whitespace to delete (ASCII only)
-                while (offset < textLength)
+                while (offset < lineEnd)
                 {
                     if (!isspace(nextCodepoint & 0xff)) break;
 
@@ -3801,7 +3938,7 @@ static int GuiTextBoxStyled(Rectangle bounds, char *text, int textSize, int styl
                 int prevCodepoint = 0;
 
                 // Check whitespace to delete (ASCII only)
-                while (offset > 0)
+                while (offset > lineStart)
                 {
                     prevCodepoint = GetCodepointPrevious(text + offset, &prevCodepointSize);
                     if (!isspace(prevCodepoint & 0xff)) break;
@@ -3813,7 +3950,7 @@ static int GuiTextBoxStyled(Rectangle bounds, char *text, int textSize, int styl
                 // Check characters of the same type to delete (either ASCII punctuation or anything non-whitespace)
                 // Not using isalnum() since it only works on ASCII characters
                 bool puctuation = ispunct(prevCodepoint & 0xff);
-                while (offset > 0)
+                while (offset > lineStart)
                 {
                     prevCodepoint = GetCodepointPrevious(text + offset, &prevCodepointSize);
                     if ((puctuation && !ispunct(prevCodepoint & 0xff)) ||
@@ -3848,8 +3985,31 @@ static int GuiTextBoxStyled(Rectangle bounds, char *text, int textSize, int styl
                 //result = RESULT_CHANGED;
             }
 
+            // Refresh the active line after deletions
+            lineStart = 0; lineEnd = textLength; lineIndex = 0;
+            if (multiline) GuiTextBoxLineAt(text, textLength, textBoxCursorIndex, &lineStart, &lineEnd, &lineIndex);
+
+            // Move cursor vertically between hard-broken lines, keeping the desired x
+            if (multiline && (lineCount > 1))
+            {
+                int targetLine = lineIndex;
+                if (GUI_KEY_PRESSED(KEY_UP) || (GUI_KEY_DOWN(KEY_UP) && autoCursorShouldTrigger)) targetLine--;
+                else if (GUI_KEY_PRESSED(KEY_DOWN) || (GUI_KEY_DOWN(KEY_DOWN) && autoCursorShouldTrigger)) targetLine++;
+
+                if ((targetLine >= 0) && (targetLine < lineCount) && (targetLine != lineIndex))
+                {
+                    int targetStart = 0;
+                    int targetEnd = 0;
+                    GuiTextBoxLineByIndex(text, textLength, targetLine, &targetStart, &targetEnd);
+                    float scaleFactor = (float)textSizeValue/(float)guiFont.baseSize;
+                    int indexInLine = GuiTextBoxIndexAtX(text, targetStart, targetEnd, guiCapture.textBoxMultiDesiredX, scaleFactor);
+                    textBoxCursorIndex = indexInLine;
+                    verticalMove = true;
+                }
+            }
+
             // Move cursor position with keys
-            if ((textBoxCursorIndex > 0) && GUI_KEY_PRESSED(KEY_LEFT) && (GUI_KEY_DOWN(KEY_LEFT_CONTROL) || GUI_KEY_DOWN(KEY_RIGHT_CONTROL)))
+            if (!verticalMove && (textBoxCursorIndex > 0) && GUI_KEY_PRESSED(KEY_LEFT) && (GUI_KEY_DOWN(KEY_LEFT_CONTROL) || GUI_KEY_DOWN(KEY_RIGHT_CONTROL)))
             {
                 int offset = textBoxCursorIndex;
                 //int accCodepointSize = 0;
@@ -3857,7 +4017,7 @@ static int GuiTextBoxStyled(Rectangle bounds, char *text, int textSize, int styl
                 int prevCodepoint = 0;
 
                 // Check whitespace to skip (ASCII only)
-                while (offset > 0)
+                while (offset > lineStart)
                 {
                     prevCodepoint = GetCodepointPrevious(text + offset, &prevCodepointSize);
                     if (!isspace(prevCodepoint & 0xff)) break;
@@ -3869,7 +4029,7 @@ static int GuiTextBoxStyled(Rectangle bounds, char *text, int textSize, int styl
                 // Check characters of the same type to skip (either ASCII punctuation or anything non-whitespace)
                 // Not using isalnum() since it only works on ASCII characters
                 bool puctuation = ispunct(prevCodepoint & 0xff);
-                while (offset > 0)
+                while (offset > lineStart)
                 {
                     prevCodepoint = GetCodepointPrevious(text + offset, &prevCodepointSize);
                     if ((puctuation && !ispunct(prevCodepoint & 0xff)) || (!puctuation && (isspace(prevCodepoint & 0xff) || ispunct(prevCodepoint & 0xff)))) break;
@@ -3880,14 +4040,14 @@ static int GuiTextBoxStyled(Rectangle bounds, char *text, int textSize, int styl
 
                 textBoxCursorIndex = offset;
             }
-            else if ((textBoxCursorIndex > 0) && (GUI_KEY_PRESSED(KEY_LEFT) || (GUI_KEY_DOWN(KEY_LEFT) && autoCursorShouldTrigger)))
+            else if (!verticalMove && (textBoxCursorIndex > 0) && (GUI_KEY_PRESSED(KEY_LEFT) || (GUI_KEY_DOWN(KEY_LEFT) && autoCursorShouldTrigger)))
             {
                 int prevCodepointSize = 0;
                 GetCodepointPrevious(text + textBoxCursorIndex, &prevCodepointSize);
 
                 textBoxCursorIndex -= prevCodepointSize;
             }
-            else if ((textLength > textBoxCursorIndex) && GUI_KEY_PRESSED(KEY_RIGHT) && (GUI_KEY_DOWN(KEY_LEFT_CONTROL) || GUI_KEY_DOWN(KEY_RIGHT_CONTROL)))
+            else if (!verticalMove && (textLength > textBoxCursorIndex) && GUI_KEY_PRESSED(KEY_RIGHT) && (GUI_KEY_DOWN(KEY_LEFT_CONTROL) || GUI_KEY_DOWN(KEY_RIGHT_CONTROL)))
             {
                 int offset = textBoxCursorIndex;
                 //int accCodepointSize = 0;
@@ -3898,7 +4058,7 @@ static int GuiTextBoxStyled(Rectangle bounds, char *text, int textSize, int styl
                 // Not using isalnum() since it only works on ASCII characters
                 nextCodepoint = GetCodepointNext(text + offset, &nextCodepointSize);
                 bool puctuation = ispunct(nextCodepoint & 0xff);
-                while (offset < textLength)
+                while (offset < lineEnd)
                 {
                     if ((puctuation && !ispunct(nextCodepoint & 0xff)) || (!puctuation && (isspace(nextCodepoint & 0xff) || ispunct(nextCodepoint & 0xff)))) break;
 
@@ -3908,7 +4068,7 @@ static int GuiTextBoxStyled(Rectangle bounds, char *text, int textSize, int styl
                 }
 
                 // Check whitespace to skip (ASCII only)
-                while (offset < textLength)
+                while (offset < lineEnd)
                 {
                     if (!isspace(nextCodepoint & 0xff)) break;
 
@@ -3919,7 +4079,7 @@ static int GuiTextBoxStyled(Rectangle bounds, char *text, int textSize, int styl
 
                 textBoxCursorIndex = offset;
             }
-            else if ((textLength > textBoxCursorIndex) && (GUI_KEY_PRESSED(KEY_RIGHT) || (GUI_KEY_DOWN(KEY_RIGHT) && autoCursorShouldTrigger)))
+            else if (!verticalMove && (textLength > textBoxCursorIndex) && (GUI_KEY_PRESSED(KEY_RIGHT) || (GUI_KEY_DOWN(KEY_RIGHT) && autoCursorShouldTrigger)))
             {
                 int nextCodepointSize = 0;
                 GetCodepointNext(text + textBoxCursorIndex, &nextCodepointSize);
@@ -3930,69 +4090,78 @@ static int GuiTextBoxStyled(Rectangle bounds, char *text, int textSize, int styl
             // Move cursor position with mouse
             if (CheckScissorCollisionPointRec(mousePosition, textBounds))
             {
-                // Account for the control text alignment when placing the editing cursor
                 int textAlign = GuiGetStyle(styleControl, TEXT_ALIGNMENT);
                 float textStartX = textBounds.x;
-                if (textAlign == TEXT_ALIGN_CENTER) textStartX += (textBounds.width - (float)GuiGetTextWidth(text + textIndexOffset))/2;
-                else if (textAlign == TEXT_ALIGN_RIGHT) textStartX += textBounds.width - (float)GuiGetTextWidth(text + textIndexOffset);
+                float scaleFactor = (float)textSizeValue/(float)guiFont.baseSize;
+                int targetLine = lineIndex;
+                int targetStart = lineStart;
+                int targetEnd = lineEnd;
+                int offset = textIndexOffset;
 
-                float scaleFactor = (float)GuiGetStyle(DEFAULT, TEXT_SIZE)/(float)guiFont.baseSize;
-                int codepointIndex = 0;
-                float glyphWidth = 0.0f;
-                float widthToMouseX = 0;
-                int mouseCursorIndex = 0;
-
-                for (int i = textIndexOffset; i < textLength; i += codepointSize)
+                if (multiline)
                 {
-                    codepoint = GetCodepointNext(&text[i], &codepointSize);
-                    codepointIndex = GetGlyphIndex(guiFont, codepoint);
-
-                    if (guiFont.glyphs[codepointIndex].advanceX == 0) glyphWidth = ((float)guiFont.recs[codepointIndex].width*scaleFactor);
-                    else glyphWidth = ((float)guiFont.glyphs[codepointIndex].advanceX*scaleFactor);
-
-                    if (mousePosition.x <= (textStartX + (widthToMouseX + glyphWidth/2)))
+                    targetLine = (int)((mousePosition.y - textBounds.y)/(float)linePitch);
+                    if ((targetLine >= 0) && (targetLine < lineCount))
                     {
-                        mouseCursor.x = textStartX + widthToMouseX;
-                        mouseCursorIndex = i;
-                        break;
+                        GuiTextBoxLineByIndex(text, textLength, targetLine, &targetStart, &targetEnd);
+                        if (targetLine != lineIndex) offset = 0;
                     }
-
-                    widthToMouseX += (glyphWidth + (float)GuiGetStyle(DEFAULT, TEXT_SPACING));
+                    else targetStart = -1;
                 }
 
-                // Check if mouse cursor is at the last position
-                int textEndWidth = GuiGetTextWidth(text + textIndexOffset);
-                if (mousePosition.x >= (textStartX + textEndWidth - glyphWidth/2))
+                if (targetStart >= 0)
                 {
-                    mouseCursor.x = textStartX + textEndWidth;
-                    mouseCursorIndex = textLength;
-                }
+                    // Account for the control text alignment when placing the editing cursor
+                    float visibleWidth = GuiTextBoxRangeWidth(text, targetStart + offset, targetEnd);
+                    if (textAlign == TEXT_ALIGN_CENTER) textStartX += (textBounds.width - visibleWidth)/2;
+                    else if (textAlign == TEXT_ALIGN_RIGHT) textStartX += textBounds.width - visibleWidth;
 
-                // Place cursor at required index on mouse click
-                if ((mouseCursor.x >= 0) && GuiIsPointerReleased())
-                {
-                    cursor.x = mouseCursor.x;
-                    textBoxCursorIndex = mouseCursorIndex;
+                    // Map X against the visible part of the line, not the beginning of the buffer
+                    int indexInLine = GuiTextBoxIndexAtX(text, targetStart + offset, targetEnd, mousePosition.x - textStartX, scaleFactor);
+                    mouseCursor.x = textStartX + GuiTextBoxRangeWidth(text, targetStart + offset, indexInLine);
+                    if (multiline) mouseCursor.y = textBounds.y + (float)(targetLine*linePitch);
+
+                    // Place cursor at required index on mouse click
+                    if ((mouseCursor.x >= 0) && GuiIsPointerReleased())
+                    {
+                        cursor.x = mouseCursor.x;
+                        textBoxCursorIndex = indexInLine;
+                        if (multiline && (targetLine != lineIndex)) textIndexOffset = 0;
+                        verticalMove = false;
+                    }
                 }
+                else mouseCursor.x = -1;
             }
             else mouseCursor.x = -1;
 
-            // Recalculate cursor position.y depending on textBoxCursorIndex
+            // Recalculate cursor position depending on current cursor index and visible line
             {
+                lineStart = 0; lineEnd = textLength; lineIndex = 0;
+                if (multiline) GuiTextBoxLineAt(text, textLength, textBoxCursorIndex, &lineStart, &lineEnd, &lineIndex);
+
                 int textAlign = GuiGetStyle(styleControl, TEXT_ALIGNMENT);
                 float textStartX = textBounds.x;
-                if (textAlign == TEXT_ALIGN_CENTER) textStartX += (textBounds.width - (float)GuiGetTextWidth(text + textIndexOffset))/2;
-                else if (textAlign == TEXT_ALIGN_RIGHT) textStartX += textBounds.width - (float)GuiGetTextWidth(text + textIndexOffset);
+                float visibleWidth = GuiTextBoxRangeWidth(text, lineStart + textIndexOffset, lineEnd);
+                if (textAlign == TEXT_ALIGN_CENTER) textStartX += (textBounds.width - visibleWidth)/2;
+                else if (textAlign == TEXT_ALIGN_RIGHT) textStartX += textBounds.width - visibleWidth;
 
-                cursor.x = textStartX + GuiGetTextWidth(text + textIndexOffset) - GuiGetTextWidth(text + textBoxCursorIndex) + GuiGetStyle(DEFAULT, TEXT_SPACING);
+                // A click or a LEFT press can move the cursor before the visible scroll offset
+                if (multiline && (textBoxCursorIndex < lineStart + textIndexOffset)) textIndexOffset = textBoxCursorIndex - lineStart;
+
+                cursor.x = textStartX + GuiTextBoxRangeWidth(text, lineStart + textIndexOffset, textBoxCursorIndex) + GuiGetStyle(DEFAULT, TEXT_SPACING);
+                if (multiline)
+                {
+                    cursor.y = textBounds.y + (float)(lineIndex*linePitch);
+                    cursor.height = (float)textSizeValue;
+                }
             }
-            //if (multiline) cursor.y = GetTextLines()
 
-            // Commit on ENTER (single line) or ESCAPE
-            if ((!multiline && GUI_KEY_PRESSED(KEY_ENTER)) || GUI_KEY_PRESSED(KEY_ESCAPE))
+            // Commit on ENTER (single line), Ctrl+ENTER (multiline) or ESCAPE
+            if ((!multiline && GUI_KEY_PRESSED(KEY_ENTER)) || commitShortcut || GUI_KEY_PRESSED(KEY_ESCAPE))
             {
                 textBoxCursorIndex = 0;     // GLOBAL: Reset the shared cursor index
                 autoCursorCounter = 0;      // GLOBAL: Reset counter for repeated keystrokes
+                guiCapture.textBoxMultiDesiredX = 0.0f;
 
                 guiCapture.editId = 0;
                 guiCapture.suppressEditStart = true;
@@ -4033,19 +4202,52 @@ static int GuiTextBoxStyled(Rectangle bounds, char *text, int textSize, int styl
 
     // Draw text considering index offset if required
     // NOTE: Text index offset depends on cursor position
-    GuiDrawText(text + textIndexOffset, textBounds, GuiGetStyle(styleControl, TEXT_ALIGNMENT), GetColor(GuiGetStyle(styleControl, TEXT + (state*3))));
+    if (multiline)
+    {
+        // Each hard-broken line behaves like a single-line TextBox row
+        int prevVAlign = GuiGetStyle(DEFAULT, TEXT_ALIGNMENT_VERTICAL);
+        GuiSetStyle(DEFAULT, TEXT_ALIGNMENT_VERTICAL, TEXT_ALIGN_TOP);
+
+        const char *linePtr = text;
+        for (int i = 0; (i < lineCount) && (linePtr != NULL); i++)
+        {
+            Rectangle rowBounds = { textBounds.x, textBounds.y + (float)(i*linePitch), textBounds.width, (float)linePitch };
+            if ((rowBounds.y < (textBounds.y + textBounds.height)) && ((rowBounds.y + textSizeValue) > textBounds.y))
+            {
+                const char *drawPtr = (i == lineIndex)? linePtr + textIndexOffset : linePtr;
+                GuiDrawText(drawPtr, rowBounds, GuiGetStyle(styleControl, TEXT_ALIGNMENT), GetColor(GuiGetStyle(styleControl, TEXT + (state*3))));
+            }
+
+            const char *next = strchr(linePtr, '\n');
+            linePtr = (next != NULL)? next + 1 : NULL;
+        }
+
+        GuiSetStyle(DEFAULT, TEXT_ALIGNMENT_VERTICAL, prevVAlign);
+    }
+    else GuiDrawText(text + textIndexOffset, textBounds, GuiGetStyle(styleControl, TEXT_ALIGNMENT), GetColor(GuiGetStyle(styleControl, TEXT + (state*3))));
 
     // Draw cursor
     if (editing && !readOnly)
     {
         //if (autoCursorMode || ((blinkCursorFrameCounter/40)%2 == 0))
-        GuiDrawRectangle(cursor, 0, BLANK, GetColor(GuiGetStyle(styleControl, BORDER_COLOR_PRESSED)));
+        bool cursorVisible = !multiline || ((cursor.y >= bounds.y) && ((cursor.y + cursor.height) <= (bounds.y + bounds.height)));
+        if (cursorVisible) GuiDrawRectangle(cursor, 0, BLANK, GetColor(GuiGetStyle(styleControl, BORDER_COLOR_PRESSED)));
 
         // Draw mouse position cursor (if required)
         if (mouseCursor.x >= 0) GuiDrawRectangle(mouseCursor, 0, BLANK, GetColor(GuiGetStyle(styleControl, BORDER_COLOR_PRESSED)));
     }
     else if (state == STATE_FOCUSED) GuiTooltip(bounds);
     //--------------------------------------------------------------------
+
+    // Keep the desired x for vertical moves; horizontal moves and clicks refresh it every frame
+    if (multiline && !verticalMove && (text != NULL))
+    {
+        int cursorLineStart = 0;
+        int cursorLineEnd = 0;
+        int cursorLineIndex = 0;
+        GuiTextBoxLineAt(text, textLength, textBoxCursorIndex, &cursorLineStart, &cursorLineEnd, &cursorLineIndex);
+        guiCapture.textBoxMultiDesiredX = GuiTextBoxRangeWidth(text, cursorLineStart, textBoxCursorIndex);
+    }
 
     guiCapture.textBoxCursorIndex = textBoxCursorIndex;
     guiCapture.autoCursorCounter = autoCursorCounter;
@@ -4059,31 +4261,18 @@ static int GuiTextBoxStyled(Rectangle bounds, char *text, int textSize, int styl
 int GuiTextBox(Rectangle bounds, char *text, int textSize)
 {
     GuiFitReport(bounds);
-    return GuiTextBoxStyled(bounds, text, textSize, TEXTBOX, GuiGetStyle(TEXTBOX, TEXT_READONLY) != 0);
+    return GuiTextBoxStyled(bounds, text, textSize, TEXTBOX, GuiGetStyle(TEXTBOX, TEXT_READONLY) != 0, false, NULL);
 }
 
-/*
-// Text Box control with multiple lines and word-wrap
-// NOTE: This text-box is readonly, no editing supported by default
-bool GuiTextBoxMulti(Rectangle bounds, char *text, int textSize)
+// Multi-line Text Box control
+// NOTE: Lines are separated by hard '\n' breaks; automatic word-wrap is not supported.
+// contentRect (optional) receives the rectangle required to display the full text:
+// widest line + control insets, and all lines with TEXT_LINE_SPACING between them.
+int GuiTextBoxMulti(Rectangle bounds, char *text, int textSize, Rectangle *contentRect)
 {
     GuiFitReport(bounds);
-    bool pressed = false;
-
-    GuiSetStyle(TEXTBOX, TEXT_READONLY, 1);
-    GuiSetStyle(DEFAULT, TEXT_WRAP_MODE, TEXT_WRAP_WORD);   // WARNING: If wrap mode enabled, text editing is not supported
-    GuiSetStyle(DEFAULT, TEXT_ALIGNMENT_VERTICAL, TEXT_ALIGN_TOP);
-
-    // TODO: Implement methods to calculate cursor position properly
-    pressed = GuiTextBox(bounds, text, textSize);
-
-    GuiSetStyle(DEFAULT, TEXT_ALIGNMENT_VERTICAL, TEXT_ALIGN_MIDDLE);
-    GuiSetStyle(DEFAULT, TEXT_WRAP_MODE, TEXT_WRAP_NONE);
-    GuiSetStyle(TEXTBOX, TEXT_READONLY, 0);
-
-    return pressed;
+    return GuiTextBoxStyled(bounds, text, textSize, TEXTBOX, GuiGetStyle(TEXTBOX, TEXT_READONLY) != 0, true, contentRect);
 }
-*/
 
 // Spinner control, returns selected value
 // NOTE: The spinner is only a layout helper: it draws two GuiButton controls and an
@@ -4204,7 +4393,7 @@ int GuiValueBox(Rectangle bounds, const char *text, int *value, int minValue, in
 
     guiCapture.scopeId = id;
     guiCapture.scopeDepth++;
-    result = GuiTextBoxStyled(bounds, valueText, RAYGUI_VALUEBOX_MAX_CHARS, VALUEBOX, false);
+    result = GuiTextBoxStyled(bounds, valueText, RAYGUI_VALUEBOX_MAX_CHARS, VALUEBOX, false, false, NULL);
     guiCapture.scopeDepth--;
 
     GuiSetStyle(VALUEBOX, TEXT_ALIGNMENT, prevAlignment);
@@ -4309,7 +4498,7 @@ int GuiValueBoxFloat(Rectangle bounds, const char *text, float *value, float min
 
     guiCapture.scopeId = id;
     guiCapture.scopeDepth++;
-    result = GuiTextBoxStyled(bounds, valueText, RAYGUI_VALUEBOX_MAX_CHARS, VALUEBOX, false);
+    result = GuiTextBoxStyled(bounds, valueText, RAYGUI_VALUEBOX_MAX_CHARS, VALUEBOX, false, false, NULL);
     guiCapture.scopeDepth--;
 
     GuiSetStyle(VALUEBOX, TEXT_ALIGNMENT, prevAlignment);

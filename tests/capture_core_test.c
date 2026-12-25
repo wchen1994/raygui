@@ -40,7 +40,9 @@ static bool gMousePressed = false;
 static bool gMouseReleased = false;
 static float gWheel = 0.0f;
 static int gKeyPressed = 0;
+static int gKeyDown = 0;
 static int gCharPressed = 0;
+static const char *gClipboardText = NULL;
 
 //----------------------------------------------------------------------------------
 // Fake raylib backend (standalone mode)
@@ -53,12 +55,13 @@ static float GetMouseWheelMove(void) { return gWheel; }
 static bool IsMouseButtonDown(int button) { (void)button; return gMouseDown; }
 static bool IsMouseButtonPressed(int button) { (void)button; return gMousePressed; }
 static bool IsMouseButtonReleased(int button) { (void)button; return gMouseReleased; }
-static bool IsKeyDown(int key) { (void)key; return false; }
+static bool IsKeyDown(int key) { return (key == gKeyDown); }
 static bool IsKeyPressed(int key) { return (key == gKeyPressed)? true : false; }
 static int GetCharPressed(void) { return gCharPressed; }
-static const char *GetClipboardText(void) { return NULL; }
+static const char *GetClipboardText(void) { return gClipboardText; }
 
 static void DrawRectangle(int x, int y, int width, int height, Color color) { (void)x; (void)y; (void)width; (void)height; (void)color; }
+static void DrawRectangleRec(Rectangle rec, Color color) { (void)rec; (void)color; }
 static void DrawRectangleGradientEx(Rectangle rec, Color col1, Color col2, Color col3, Color col4) { (void)rec; (void)col1; (void)col2; (void)col3; (void)col4; }
 
 static Font GetFontDefault(void)
@@ -141,7 +144,9 @@ static void ResetGui(void)
     memset(&guiCapture, 0, sizeof(guiCapture));
     gWheel = 0.0f;
     gKeyPressed = 0;
+    gKeyDown = 0;
     gCharPressed = 0;
+    gClipboardText = NULL;
     gMouse = RAYGUI_CLITERAL(Vector2){ 0, 0 };
     gMouseDown = false;
     gMousePressed = false;
@@ -1718,6 +1723,200 @@ static void TestHostDrivenRelease(void)
     GuiEnd();
 }
 
+//----------------------------------------------------------------------------------
+// Multiline TextBox tests
+//----------------------------------------------------------------------------------
+static char gMultiText[64] = "abcd\nef";
+static int gMultiResult = RESULT_NONE;
+static Rectangle gMultiContent = { 0 };
+static int gMultiButtonClicks = 0;
+
+static void DrawMultiTextBoxOnly(void)
+{
+    gMultiResult = GuiTextBoxMulti(RAYGUI_CLITERAL(Rectangle){ 0, 0, 140, 70 }, gMultiText, (int)sizeof(gMultiText), &gMultiContent);
+}
+
+static void DrawMultiTextBoxNullRect(void)
+{
+    gMultiResult = GuiTextBoxMulti(RAYGUI_CLITERAL(Rectangle){ 0, 0, 140, 70 }, gMultiText, (int)sizeof(gMultiText), NULL);
+}
+
+static void DrawMultiTextBoxOverButton(void)
+{
+    gMultiResult = GuiTextBoxMulti(RAYGUI_CLITERAL(Rectangle){ 0, 0, 140, 70 }, gMultiText, (int)sizeof(gMultiText), &gMultiContent);
+    if (GuiButton(RAYGUI_CLITERAL(Rectangle){ 160, 0, 60, 30 }, NULL)) gMultiButtonClicks++;
+}
+
+static void TypeMultiKey(int key)
+{
+    gKeyPressed = key;
+    Begin(RAYGUI_CLITERAL(Vector2){ 10, 10 }, false, false, false);
+    DrawMultiTextBoxOnly();
+    End();
+    gKeyPressed = 0;
+}
+
+static void TestTextBoxMultiContentRect(void)
+{
+    ResetGui();
+    gFontRecs[0].width = 8;
+    gFontRecs[0].height = 10;
+    strcpy(gMultiText, "a\nbcd");
+
+    Begin(RAYGUI_CLITERAL(Vector2){ 0, 0 }, false, false, false);
+    DrawMultiTextBoxOnly();
+    End();
+
+    CHECK((gMultiContent.x == 0.0f) && (gMultiContent.y == 0.0f), "contentRect starts at the control origin");
+    CHECK(gMultiContent.width == 37.0f, "contentRect width is the widest line plus insets");
+    CHECK(gMultiContent.height == 42.0f, "contentRect height counts every hard-broken line");
+
+    GuiSetStyle(TEXTBOX, TEXT_READONLY, 1);
+    Begin(RAYGUI_CLITERAL(Vector2){ 0, 0 }, false, false, false);
+    DrawMultiTextBoxOnly();
+    End();
+    GuiSetStyle(TEXTBOX, TEXT_READONLY, 0);
+    CHECK((gMultiContent.width == 37.0f) && (gMultiContent.height == 42.0f), "read-only frames still report contentRect");
+
+    Begin(RAYGUI_CLITERAL(Vector2){ 0, 0 }, false, false, false);
+    DrawMultiTextBoxNullRect();
+    End();
+    CHECK(gMultiResult == RESULT_NONE, "NULL contentRect is accepted");
+}
+
+static void TestTextBoxMultiCommit(void)
+{
+    ResetGui();
+    gFontRecs[0].width = 8;
+    strcpy(gMultiText, "ab");
+
+    PressRelease(RAYGUI_CLITERAL(Vector2){ 23, 10 }, DrawMultiTextBoxOnly);
+    CHECK(GuiIsEditing(), "multiline text box enters editing on a confirmed tap");
+
+    TypeMultiKey(KEY_ENTER);
+    CHECK(gMultiResult == RESULT_NONE, "ENTER does not commit a multiline text box");
+    CHECK(strcmp(gMultiText, "ab\n") == 0, "ENTER inserts a line break at the cursor");
+
+    TypeMultiKey(KEY_ESCAPE);
+    CHECK(gMultiResult == RESULT_PRESSED, "ESCAPE commits a multiline text box");
+    CHECK(!GuiIsEditing(), "ESCAPE leaves multiline edit mode");
+}
+
+static void TestTextBoxMultiCtrlEnter(void)
+{
+    ResetGui();
+    strcpy(gMultiText, "xy");
+
+    PressRelease(RAYGUI_CLITERAL(Vector2){ 23, 10 }, DrawMultiTextBoxOnly);
+    gKeyDown = KEY_LEFT_CONTROL;
+    gKeyPressed = KEY_ENTER;
+    Begin(RAYGUI_CLITERAL(Vector2){ 10, 10 }, false, false, false);
+    DrawMultiTextBoxOnly();
+    End();
+    gKeyPressed = 0;
+    gKeyDown = 0;
+
+    CHECK(strcmp(gMultiText, "xy") == 0, "Ctrl+ENTER does not insert a line break");
+    CHECK(gMultiResult == RESULT_PRESSED, "Ctrl+ENTER commits a multiline text box");
+}
+
+static void TestTextBoxMultiVerticalCursor(void)
+{
+    ResetGui();
+    gFontRecs[0].width = 8;
+    strcpy(gMultiText, "abcd\nef");
+
+    PressRelease(RAYGUI_CLITERAL(Vector2){ 23, 32 }, DrawMultiTextBoxOnly);
+    TypeMultiKey(KEY_UP);
+    gCharPressed = 'X';
+    Begin(RAYGUI_CLITERAL(Vector2){ 10, 10 }, false, false, false);
+    DrawMultiTextBoxOnly();
+    End();
+    gCharPressed = 0;
+    CHECK(strcmp(gMultiText, "abXcd\nef") == 0, "UP keeps the desired column on the previous line");
+
+    TypeMultiKey(KEY_DOWN);
+    gCharPressed = 'Y';
+    Begin(RAYGUI_CLITERAL(Vector2){ 10, 10 }, false, false, false);
+    DrawMultiTextBoxOnly();
+    End();
+    gCharPressed = 0;
+    CHECK(strcmp(gMultiText, "abXcd\nefY") == 0, "DOWN keeps the desired column on the next line");
+}
+
+static void TestTextBoxMultiClickXAndVerticalColumn(void)
+{
+    ResetGui();
+    gFontRecs[0].width = 8;
+    strcpy(gMultiText, "abcdefgh\ncd");
+
+    Rectangle textBounds = GetTextBounds(TEXTBOX, RAYGUI_CLITERAL(Rectangle){ 0, 0, 140, 70 });
+    float scale = (float)GuiGetStyle(DEFAULT, TEXT_SIZE)/(float)guiFont.baseSize;
+    float glyphWidth = (float)gFontRecs[0].width*scale;
+    int linePitch = GuiGetStyle(DEFAULT, TEXT_SIZE) + GuiGetStyle(DEFAULT, TEXT_LINE_SPACING);
+
+    // Start editing, then click after the first glyph on the short second line
+    PressRelease(RAYGUI_CLITERAL(Vector2){ 10, 10 }, DrawMultiTextBoxOnly);
+    PressRelease(RAYGUI_CLITERAL(Vector2){ textBounds.x + glyphWidth, textBounds.y + (float)linePitch }, DrawMultiTextBoxOnly);
+
+    // A longer first line must not collapse the desired column to zero
+    TypeMultiKey(KEY_UP);
+    gCharPressed = 'X';
+    Begin(RAYGUI_CLITERAL(Vector2){ 10, 10 }, false, false, false);
+    DrawMultiTextBoxOnly();
+    End();
+    gCharPressed = 0;
+
+    CHECK(strcmp(gMultiText, "aXbcdefgh\ncd") == 0, "click X on a short line keeps that column when moving up");
+}
+
+static void TestTextBoxMultiClickAndDelete(void)
+{
+    ResetGui();
+    gFontRecs[0].width = 8;
+    strcpy(gMultiText, "ab\ncd");
+
+    PressRelease(RAYGUI_CLITERAL(Vector2){ 10, 10 }, DrawMultiTextBoxOnly);
+    PressRelease(RAYGUI_CLITERAL(Vector2){ 23, 10 }, DrawMultiTextBoxOnly);
+    TypeMultiKey(KEY_DELETE);
+
+    CHECK(strcmp(gMultiText, "abcd") == 0, "DELETE at a line end merges two lines");
+}
+
+static void TestTextBoxMultiOutsideCommit(void)
+{
+    ResetGui();
+    gFontRecs[0].width = 8;
+    strcpy(gMultiText, "a\nb");
+    gMultiButtonClicks = 0;
+
+    PressRelease(RAYGUI_CLITERAL(Vector2){ 10, 10 }, DrawMultiTextBoxOverButton);
+    CHECK(GuiIsEditing(), "multiline editor owns the modal focus");
+
+    PressRelease(RAYGUI_CLITERAL(Vector2){ 180, 10 }, DrawMultiTextBoxOverButton);
+    CHECK(gMultiResult == RESULT_PRESSED, "outside click commits the multiline editor on release");
+    CHECK(gMultiButtonClicks == 0, "outside click does not activate the control underneath");
+}
+
+static void TestTextBoxMultiPaste(void)
+{
+    ResetGui();
+    strcpy(gMultiText, "a");
+
+    PressRelease(RAYGUI_CLITERAL(Vector2){ 10, 10 }, DrawMultiTextBoxOnly);
+    gClipboardText = "X\nY";
+    gKeyDown = KEY_LEFT_CONTROL;
+    gKeyPressed = KEY_V;
+    Begin(RAYGUI_CLITERAL(Vector2){ 10, 10 }, false, false, false);
+    DrawMultiTextBoxOnly();
+    End();
+    gKeyPressed = 0;
+    gKeyDown = 0;
+    gClipboardText = NULL;
+
+    CHECK(strcmp(gMultiText, "aX\nY") == 0, "pasted line breaks are inserted as new lines");
+}
+
 int main(void)
 {
     GuiLoadStyleDefault();
@@ -1735,6 +1934,14 @@ int main(void)
     TestTextBoxOutsideCommit();
     TestModalDragKeepsCapture();
     TestTextBoxExclusiveInput();
+    TestTextBoxMultiContentRect();
+    TestTextBoxMultiCommit();
+    TestTextBoxMultiCtrlEnter();
+    TestTextBoxMultiVerticalCursor();
+    TestTextBoxMultiClickXAndVerticalColumn();
+    TestTextBoxMultiClickAndDelete();
+    TestTextBoxMultiOutsideCommit();
+    TestTextBoxMultiPaste();
     TestValueBox();
     TestValueBoxParseOnCommit();
     TestValueBoxFloat();

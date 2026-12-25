@@ -41,6 +41,7 @@ if(${BUILD_RAYGUI_EXAMPLES})
         portable_window
         property_list
         scroll_panel
+        scroll_textbox
         style_selector
     )
 
